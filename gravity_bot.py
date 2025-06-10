@@ -4,6 +4,8 @@ import json
 from telegram import Update, ForceReply
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
 
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+
 # Включаем логирование
 logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -70,7 +72,7 @@ async def location_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 def main() -> None:
     # Создаем приложение и передаем ему токен вашего бота
-    application = ApplicationBuilder().token('7692557664:AAF-JAGBrnwlX-_E8F_8ZZsJ2Gy_AcaGdBo').build()
+    application = ApplicationBuilder().token('TELEGRAM_BOT_TOKEN').build()
 
     # Регистрация обработчиков
     application.add_handler(CommandHandler("start", start))
