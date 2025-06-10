@@ -1,7 +1,8 @@
+import os
 import logging
 import math
 import json
-from telegram import Update, ForceReply
+from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
