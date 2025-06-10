@@ -5,6 +5,8 @@ from telegram import Update, ForceReply
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+if not TELEGRAM_TOKEN:
+    raise ValueError("Токен бота не найден! Проверьте переменные окружения.")
 
 # Включаем логирование
 logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
@@ -72,7 +74,7 @@ async def location_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 def main() -> None:
     # Создаем приложение и передаем ему токен вашего бота
-    application = ApplicationBuilder().token('TELEGRAM_BOT_TOKEN').build()
+    application = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
 
     # Регистрация обработчиков
     application.add_handler(CommandHandler("start", start))
