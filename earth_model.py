@@ -3,7 +3,9 @@ Earth Model: WGS84 + Somigliana + EGM96 (360) + DEM 1 + Bouguer
 """
 import math
 import os
+from dataclasses import dataclass
 from functools import lru_cache
+from typing import Literal
 
 import numpy as np
 
@@ -44,6 +46,21 @@ _DIRT[1:] = np.where(_sqrt_arr[1:] > 0, 1.0 / _sqrt_arr[1:], 0.0)
 _OCEAN_THRESHOLD = 5.0
 ALT_MIN = -500.0
 ALT_MAX = 20000.0
+
+
+@dataclass(frozen=True)
+class GravityResult:
+    """Named gravity calculation result with the height source identified."""
+
+    gravity: float
+    orthometric_height: float
+    geoid_undulation: float
+    normal_gravity: float
+    height_source: Literal['manual', 'gps', 'dem']
+    free_air_correction: float
+    bouguer_correction: float
+    bouguer_model: Literal['crust', 'water']
+    delta_g_mgal: float
 
 
 def compute_somigliana_gravity(lat_deg: float) -> float:
@@ -217,24 +234,68 @@ def is_valid_gps_altitude(altitude: float | None) -> bool:
     return altitude is not None and ALT_MIN <= altitude <= ALT_MAX
 
 
+def is_valid_orthometric_height(height: float | None) -> bool:
+    return height is not None and ALT_MIN <= height <= ALT_MAX
+
+
+def compute_gravity_details(
+    lat_deg: float,
+    lon_deg: float,
+    altitude: float | None = None,
+    *,
+    orthometric_height: float | None = None,
+) -> GravityResult:
+    """Calculate gravity using GPS ellipsoidal or manual orthometric height.
+
+    ``altitude`` retains the historical meaning: height above the WGS84
+    ellipsoid. ``orthometric_height`` is a user-provided height above the
+    geoid and therefore must not have the geoid undulation subtracted again.
+    When both are supplied, the explicit orthometric height takes precedence.
+    """
+    g0 = compute_somigliana_gravity(lat_deg)
+    N = compute_egm96_undulation(lat_deg, lon_deg)
+
+    if orthometric_height is not None:
+        if not is_valid_orthometric_height(orthometric_height):
+            raise ValueError(f'Недопустимая высота над уровнем моря: {orthometric_height}')
+        h_ortho = float(orthometric_height)
+        height_source: Literal['manual', 'gps', 'dem'] = 'manual'
+    elif is_valid_gps_altitude(altitude):
+        h_ortho = float(altitude) - N
+        height_source = 'gps'
+    else:
+        h_ortho = compute_dem_height(lat_deg, lon_deg)
+        height_source = 'dem'
+
+    free_air_correction = -FREE_AIR * h_ortho
+    ocean = is_ocean(lat_deg, lon_deg)
+    if ocean:
+        bouguer_coefficient = BOUGUER_WATER
+        bouguer_model: Literal['crust', 'water'] = 'water'
+    else:
+        bouguer_coefficient = BOUGUER_CRUST
+        bouguer_model = 'crust'
+    bouguer_correction = bouguer_coefficient * h_ortho
+    g = g0 + free_air_correction + bouguer_correction
+
+    return GravityResult(
+        gravity=g,
+        orthometric_height=h_ortho,
+        geoid_undulation=N,
+        normal_gravity=g0,
+        height_source=height_source,
+        free_air_correction=free_air_correction,
+        bouguer_correction=bouguer_correction,
+        bouguer_model=bouguer_model,
+        delta_g_mgal=(g - g0) * 100000.0,
+    )
+
+
 def compute_gravity(
     lat_deg: float,
     lon_deg: float,
     altitude: float | None = None,
 ) -> tuple[float, float, float]:
-    g0 = compute_somigliana_gravity(lat_deg)
-    N = compute_egm96_undulation(lat_deg, lon_deg)
-
-    if not is_valid_gps_altitude(altitude):
-        altitude = None
-
-    if altitude is not None:
-        h_ortho = altitude - N
-    else:
-        h_ortho = compute_dem_height(lat_deg, lon_deg)
-
-    ocean = is_ocean(lat_deg, lon_deg)
-    bouguer = BOUGUER_WATER if ocean else BOUGUER_CRUST
-    g = g0 - FREE_AIR * h_ortho + bouguer * h_ortho
-
-    return g, h_ortho, N
+    """Backward-compatible tuple interface; altitude is ellipsoidal GPS height."""
+    result = compute_gravity_details(lat_deg, lon_deg, altitude)
+    return result.gravity, result.orthometric_height, result.geoid_undulation
