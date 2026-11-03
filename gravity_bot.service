@@ -1,0 +1,28 @@
+[Unit]
+Description=Gravity Bot — Telegram bot for gravity calculation
+Documentation=https://github.com/stas/gravity_bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gravitybot
+Group=gravitybot
+WorkingDirectory=/opt/gravity_bot
+
+EnvironmentFile=/opt/gravity_bot/.env
+ExecStart=/opt/gravity_bot/venv/bin/python /opt/gravity_bot/gravity_bot.py
+
+Restart=on-failure
+RestartSec=10
+
+StandardOutput=journal
+StandardError=journal
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

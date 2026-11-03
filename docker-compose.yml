@@ -1,0 +1,6 @@
+services:
+  gravity_bot:
+    build: .
+    image: gravity_bot:latest
+    env_file: .env
+    restart: unless-stopped
