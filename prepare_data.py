@@ -3,12 +3,12 @@
 Запустить один раз: python prepare_data.py
 """
 import re
-import struct
-import numpy as np
 import os
 import math
+import numpy as np
 
 DATA_DIR = os.path.dirname(os.path.abspath(__file__))
+_EGM96_RECORD_COUNT = 65342
 
 def convert_egm96_c_to_npy(src_path: str = ""):
     """Конвертирует EGM96 коэффициенты из C-заголовка в numpy .npy
@@ -27,20 +27,36 @@ def convert_egm96_c_to_npy(src_path: str = ""):
     with open(src_path, 'r', encoding='utf-8') as f:
         content = f.read()
 
-    start = content.find('{0,0,0,0}')
-    end = content.find('};', start)
-    data_str = content[start:end+1]
+    start_match = re.search(r'\{\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\}', content)
+    if start_match is None:
+        raise ValueError("В EGM96-заголовке не найден маркер начала коэффициентов")
+    end = content.find('};', start_match.end())
+    if end < 0:
+        raise ValueError("В EGM96-заголовке не найден конец массива коэффициентов")
 
-    entries = re.findall(r'\{([^}]+)\}', data_str)
+    data_str = content[start_match.start():end]
+    entries = re.findall(r'\{([^{}]*)\}', data_str)
+    rows = []
+    for index, entry in enumerate(entries, start=1):
+        parts = [part.strip() for part in entry.split(',')]
+        if len(parts) != 4 or any(not part for part in parts):
+            raise ValueError(f"Некорректная запись коэффициентов EGM96 №{index}")
+        try:
+            row = [float(part) for part in parts]
+        except ValueError as error:
+            raise ValueError(f"Некорректное число в записи EGM96 №{index}") from error
+        if not all(math.isfinite(value) for value in row):
+            raise ValueError(f"Неконечное число в записи EGM96 №{index}")
+        rows.append(row)
 
-    n = len(entries)
-    arr = np.zeros((n, 4), dtype=np.float64)
-    for i, entry in enumerate(entries):
-        parts = entry.split(',')
-        for j in range(4):
-            val = parts[j].strip()
-            if val:
-                arr[i, j] = float(val)
+    if len(rows) != _EGM96_RECORD_COUNT:
+        raise ValueError(
+            f"Некорректное число коэффициентов EGM96: ожидалось {_EGM96_RECORD_COUNT}, "
+            f"получено {len(rows)}"
+        )
+
+    arr = np.asarray(rows, dtype=np.float64)
+    n = len(rows)
 
     np.save(dst_path, arr)
     print(f'EGM96: {n} записей сохранено в {dst_path} ({os.path.getsize(dst_path)//1024} KB)')
@@ -196,9 +212,11 @@ def generate_dem_1deg():
     return dem
 
 
-if __name__ == '__main__':
+def main(argv: list[str] | None = None) -> None:
     import sys
-    src = sys.argv[1] if len(sys.argv) > 1 else ""
+
+    args = sys.argv[1:] if argv is None else argv
+    src = args[0] if args else os.environ.get("EGM96_SRC", "")
     print('=== Подготовка данных Gravity Bot ===')
     if src:
         convert_egm96_c_to_npy(src)
@@ -208,3 +226,7 @@ if __name__ == '__main__':
             "Укажите путь к EGM96_data.h для генерации EGM96")
     generate_dem_1deg()
     print('Готово!')
+
+
+if __name__ == '__main__':
+    main()

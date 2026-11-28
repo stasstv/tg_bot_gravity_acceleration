@@ -3,6 +3,7 @@ import os
 from importlib.util import find_spec
 from time import time
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
@@ -36,7 +37,7 @@ RATE_LIMIT_WINDOW = 1.0
 RATE_LIMIT_MAX = 5
 _rate_limit_buckets: dict = {}
 _PENDING_LOCATION_KEY = "pending_gravity_location"
-_AUTO_CALLBACK_DATA = "gravity:auto"
+_AUTO_CALLBACK_PREFIX = "gravity:auto:"
 
 
 def _get_telegram_proxy_url() -> str | None:
@@ -87,12 +88,12 @@ def _build_application(token: str, proxy_url: str | None = None):
 
     try:
         builder = builder.proxy(proxy_url).get_updates_proxy(proxy_url)
-        return builder.build()
     except Exception:
         logger.error(
             "Не удалось настроить SOCKS5-прокси; проверьте URL и установленные зависимости"
         )
         raise SystemExit(1) from None
+    return builder.build()
 
 
 def _rate_limit(user_id: int) -> bool:
@@ -169,9 +170,11 @@ async def location_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             "latitude": lat,
             "longitude": lon,
             "gps_altitude": alt,
+            "callback_id": uuid4().hex,
         }
+        callback_data = _AUTO_CALLBACK_PREFIX + context.user_data[_PENDING_LOCATION_KEY]["callback_id"]
         keyboard = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("Продолжить автоматически", callback_data=_AUTO_CALLBACK_DATA)]]
+            [[InlineKeyboardButton("Продолжить автоматически", callback_data=callback_data)]]
         )
         await update.message.reply_text(
             "Если известна высота над уровнем моря, отправьте её в метрах.\n"
@@ -263,7 +266,7 @@ async def automatic_height_callback(update: Update, context: ContextTypes.DEFAUL
     query = update.callback_query
     await query.answer()
     pending = context.user_data.get(_PENDING_LOCATION_KEY)
-    if pending is None:
+    if pending is None or query.data != _AUTO_CALLBACK_PREFIX + pending.get("callback_id", ""):
         await query.edit_message_text("Запрос устарел. Отправьте геолокацию ещё раз.")
         return
 
@@ -289,7 +292,7 @@ def main() -> None:
             "Токен не найден! Установите TELEGRAM_BOT_TOKEN\n"
             "Пример: export TELEGRAM_BOT_TOKEN='token'"
         )
-        return
+        raise SystemExit(1)
 
     try:
         proxy_url = _get_telegram_proxy_url()
@@ -301,7 +304,12 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(MessageHandler(filters.LOCATION, location_handler))
-    app.add_handler(CallbackQueryHandler(automatic_height_callback, pattern=f"^{_AUTO_CALLBACK_DATA}$"))
+    app.add_handler(
+        CallbackQueryHandler(
+            automatic_height_callback,
+            pattern=f"^{_AUTO_CALLBACK_PREFIX[:-1]}(?::[0-9a-f]{{32}})?$",
+        )
+    )
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, manual_height_handler))
     app.add_error_handler(error_handler)
 

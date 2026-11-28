@@ -26,6 +26,6 @@ Telegram bot that takes a user's shared location and reports gravity (g), height
 - `dem_1deg.npy` is a synthetic approximation built from hand-coded continent and mountain rules in `prepare_data.py`, not real terrain data. Don't present its output as measured elevation.
 - EGM96 results are cached on a 0.5° grid (`compute_egm96_undulation` rounds lat/lon to 0.5°). Changing that resolution changes outputs.
 - Altitude handling: a GPS altitude outside -500..20000 m is discarded and the DEM is used instead. With a GPS altitude, the ellipsoidal height is `altitude - N`. Without one, the DEM height is used directly.
-- Ocean vs land Bouguer correction is chosen from `DEM < 5 m` inside `compute_gravity`. The breakdown lines in `location_handler` (`free-air`, `Bouguer`) are hard-coded as `3.086e-6` and `1.119e-6` and always use the crust Bouguer value, so they can disagree with the total `g` over ocean. Update them together with `earth_model.py` if the model changes.
+- Ocean vs land Bouguer correction is chosen from `DEM < 5 m` inside `compute_gravity_details`. `_format_gravity_result` displays the signed `free_air_correction`, `bouguer_model`, and `bouguer_correction` returned by `GravityResult`, so the breakdown matches the calculation.
 - Rate limiting is in-memory per user: 5 requests per 1 s window. It resets on restart.
 - The EGM96 Legendre/harmonic code is numerically delicate. Verify any change against known undulation values before shipping it.

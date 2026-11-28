@@ -34,8 +34,28 @@ _COEFFS = 65341
 _NMAX2P = 2 * _NMAX + 1
 
 _DATA_DIR = os.path.dirname(os.path.abspath(__file__))
-_EGM96 = np.load(os.path.join(_DATA_DIR, 'egm96_coeff.npy'))
-_DEM = np.load(os.path.join(_DATA_DIR, 'dem_1deg.npy'))
+
+
+def _validate_model_data(name: str, data: np.ndarray, expected_shape: tuple[int, ...]) -> np.ndarray:
+    if data.shape != expected_shape:
+        raise ValueError(
+            f"Некорректная форма {name}: ожидалась {expected_shape}, получена {data.shape}"
+        )
+    is_real_numeric = (
+        np.issubdtype(data.dtype, np.integer)
+        or np.issubdtype(data.dtype, np.floating)
+    )
+    if not is_real_numeric or not np.isfinite(data).all():
+        raise ValueError(f"{name} должен содержать только конечные вещественные числа")
+    return data
+
+
+_EGM96 = _validate_model_data(
+    'egm96_coeff.npy', np.load(os.path.join(_DATA_DIR, 'egm96_coeff.npy')), (_COEFFS + 1, 4)
+)
+_DEM = _validate_model_data(
+    'dem_1deg.npy', np.load(os.path.join(_DATA_DIR, 'dem_1deg.npy')), (180, 360)
+)
 
 _sqrt_arr = np.sqrt(np.arange(_NMAX2P + 1, dtype=np.float64))
 _DRTS = np.zeros(_NMAX2P + 1, dtype=np.float64)
@@ -198,22 +218,21 @@ def compute_egm96_undulation(lat_deg: float, lon_deg: float) -> float:
 
 
 def compute_dem_height(lat_deg: float, lon_deg: float) -> float:
-    i = 90.0 - lat_deg
-    lon_360 = lon_deg if lon_deg >= 0 else lon_deg + 360.0
-    if lon_360 >= 360.0:
-        lon_360 = 0.0
-    j = lon_360
+    if not math.isfinite(lat_deg) or not math.isfinite(lon_deg):
+        raise ValueError("Координаты DEM должны быть конечными числами")
 
-    i0 = int(math.floor(i))
-    j0 = int(math.floor(j))
-    i0 = max(0, min(i0, 178))
-    j0 = max(0, min(j0, 358))
+    # DEM samples are at cell centers: latitude 89.5..-89.5 and longitude
+    # 0.5..359.5. Clamp beyond the polar centers and wrap longitude across
+    # the 360-degree seam before finding the surrounding samples.
+    row = min(max(89.5 - lat_deg, 0.0), 179.0)
+    i0 = int(math.floor(row))
+    i1 = min(i0 + 1, 179)
+    fi = row - i0
 
-    i1 = i0 + 1
-    j1 = j0 + 1 if j0 + 1 < 360 else 0
-
-    fi = i - i0
-    fj = j - j0
+    column = ((lon_deg % 360.0) - 0.5) % 360.0
+    j0 = int(math.floor(column))
+    j1 = (j0 + 1) % 360
+    fj = column - j0
 
     h00 = _DEM[i0, j0]
     h10 = _DEM[i1, j0]

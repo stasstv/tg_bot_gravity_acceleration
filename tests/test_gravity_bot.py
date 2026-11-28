@@ -11,6 +11,7 @@ def make_pending(gps_altitude=120.0):
         "latitude": 55.75,
         "longitude": 37.62,
         "gps_altitude": gps_altitude,
+        "callback_id": "a" * 32,
     }
 
 
@@ -111,6 +112,32 @@ class TelegramProxyConfigTests(unittest.TestCase):
         self.assertNotIn("secret", " ".join(captured.output))
         self.assertNotIn("password", " ".join(captured.output))
 
+    def test_application_build_error_is_not_reported_as_proxy_error(self):
+        builder = Mock()
+        builder.token.return_value = builder
+        builder.proxy.return_value = builder
+        builder.get_updates_proxy.return_value = builder
+        builder.build.side_effect = RuntimeError("application build failed")
+
+        with (
+            patch.object(gravity_bot, "ApplicationBuilder", return_value=builder),
+            patch.object(gravity_bot.logger, "error") as log_error,
+            self.assertRaisesRegex(RuntimeError, "application build failed"),
+        ):
+            gravity_bot._build_application("telegram-token", "socks5://proxy.example:1080")
+
+        log_error.assert_not_called()
+
+    def test_missing_token_exits_with_nonzero_status(self):
+        with (
+            patch.dict(gravity_bot.os.environ, {}, clear=True),
+            self.assertLogs(gravity_bot.logger, level="ERROR"),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            gravity_bot.main()
+
+        self.assertEqual(raised.exception.code, 1)
+
 
 class HeightInputHandlerTests(unittest.IsolatedAsyncioTestCase):
     async def test_location_prompts_and_stores_pending_coordinates(self):
@@ -128,7 +155,14 @@ class HeightInputHandlerTests(unittest.IsolatedAsyncioTestCase):
             await gravity_bot.location_handler(update, context)
 
         pending = context.user_data[gravity_bot._PENDING_LOCATION_KEY]
-        self.assertEqual(pending, make_pending())
+        self.assertEqual(
+            {key: pending[key] for key in ("latitude", "longitude", "gps_altitude")},
+            {key: make_pending()[key] for key in ("latitude", "longitude", "gps_altitude")},
+        )
+        callback_data = message.reply_text.await_args.kwargs[
+            'reply_markup'
+        ].inline_keyboard[0][0].callback_data
+        self.assertEqual(callback_data, gravity_bot._AUTO_CALLBACK_PREFIX + pending['callback_id'])
         message.reply_text.assert_awaited_once()
         self.assertIsNotNone(message.reply_text.await_args.kwargs['reply_markup'])
 
@@ -165,7 +199,11 @@ class HeightInputHandlerTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(gps_altitude=gps_altitude):
                 pending = make_pending(gps_altitude)
                 context = SimpleNamespace(user_data={gravity_bot._PENDING_LOCATION_KEY: pending})
-                query = SimpleNamespace(answer=AsyncMock(), edit_message_text=AsyncMock())
+                query = SimpleNamespace(
+                    data=gravity_bot._AUTO_CALLBACK_PREFIX + pending['callback_id'],
+                    answer=AsyncMock(),
+                    edit_message_text=AsyncMock(),
+                )
                 update = SimpleNamespace(callback_query=query)
 
                 with patch.object(gravity_bot, '_calculate_pending_location', return_value='result') as calc:
@@ -188,8 +226,65 @@ class HeightInputHandlerTests(unittest.IsolatedAsyncioTestCase):
             await gravity_bot.location_handler(update, context)
 
         self.assertEqual(
-            context.user_data[gravity_bot._PENDING_LOCATION_KEY],
+            {
+                key: context.user_data[gravity_bot._PENDING_LOCATION_KEY][key]
+                for key in ("latitude", "longitude", "gps_altitude")
+            },
             {"latitude": 1.0, "longitude": 2.0, "gps_altitude": None},
+        )
+
+    async def test_old_location_button_does_not_calculate_new_pending_location(self):
+        context = SimpleNamespace(user_data={})
+        first_message = SimpleNamespace(
+            location=SimpleNamespace(latitude=10.0, longitude=20.0, altitude=None),
+            reply_text=AsyncMock(),
+        )
+        first_update = SimpleNamespace(effective_user=SimpleNamespace(id=70003), message=first_message)
+        second_message = SimpleNamespace(
+            location=SimpleNamespace(latitude=30.0, longitude=40.0, altitude=None),
+            reply_text=AsyncMock(),
+        )
+        second_update = SimpleNamespace(effective_user=SimpleNamespace(id=70003), message=second_message)
+
+        with patch.object(gravity_bot, '_rate_limit', return_value=True):
+            await gravity_bot.location_handler(first_update, context)
+            old_callback_data = first_message.reply_text.await_args.kwargs[
+                'reply_markup'
+            ].inline_keyboard[0][0].callback_data
+            await gravity_bot.location_handler(second_update, context)
+
+        newest_pending = context.user_data[gravity_bot._PENDING_LOCATION_KEY]
+        query = SimpleNamespace(
+            data=old_callback_data,
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        )
+        update = SimpleNamespace(callback_query=query)
+
+        with patch.object(gravity_bot, '_calculate_pending_location') as calculate:
+            await gravity_bot.automatic_height_callback(update, context)
+
+        calculate.assert_not_called()
+        self.assertIs(context.user_data[gravity_bot._PENDING_LOCATION_KEY], newest_pending)
+        query.edit_message_text.assert_awaited_once_with(
+            "Запрос устарел. Отправьте геолокацию ещё раз."
+        )
+
+    async def test_automatic_callback_without_pending_location_is_rejected(self):
+        query = SimpleNamespace(
+            data=gravity_bot._AUTO_CALLBACK_PREFIX + 'b' * 32,
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        )
+        update = SimpleNamespace(callback_query=query)
+        context = SimpleNamespace(user_data={})
+
+        with patch.object(gravity_bot, '_calculate_pending_location') as calculate:
+            await gravity_bot.automatic_height_callback(update, context)
+
+        calculate.assert_not_called()
+        query.edit_message_text.assert_awaited_once_with(
+            "Запрос устарел. Отправьте геолокацию ещё раз."
         )
 
 
