@@ -1,6 +1,6 @@
 [Unit]
 Description=Gravity Bot — Telegram bot for gravity calculation
-Documentation=https://github.com/stas/gravity_bot
+Documentation=https://github.com/stasstv/tg_bot_gravity_acceleration
 After=network-online.target
 Wants=network-online.target
 
@@ -11,6 +11,7 @@ Group=gravitybot
 WorkingDirectory=/opt/gravity_bot
 
 EnvironmentFile=/opt/gravity_bot/.env
+ExecStartPre=/opt/gravity_bot/venv/bin/python /opt/gravity_bot/prepare_data.py --check
 ExecStart=/opt/gravity_bot/venv/bin/python /opt/gravity_bot/gravity_bot.py
 
 Restart=on-failure

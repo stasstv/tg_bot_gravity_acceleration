@@ -2,15 +2,40 @@
 Скрипт подготовки данных: конвертация EGM96 и генерация DEM.
 Запустить один раз: python prepare_data.py
 """
-import re
-import os
+import argparse
+import hashlib
 import math
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
 import numpy as np
 
-DATA_DIR = os.path.dirname(os.path.abspath(__file__))
-_EGM96_RECORD_COUNT = 65342
+from model_data import DEM_FILE, DEM_SHAPE, EGM96_FILE, EGM96_SHAPE, ModelDataError, load_array, validate_array
 
-def convert_egm96_c_to_npy(src_path: str = ""):
+DATA_DIR = os.path.dirname(os.path.abspath(__file__))
+_EGM96_RECORD_COUNT = EGM96_SHAPE[0]
+
+
+def _save_atomic(path: str, array: np.ndarray) -> None:
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False) as stream:
+            temporary = stream.name
+            np.save(stream, array, allow_pickle=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            Path(temporary).unlink(missing_ok=True)
+
+
+def convert_egm96_c_to_npy(src_path: str = "", *, sha256: str | None = None):
     """Конвертирует EGM96 коэффициенты из C-заголовка в numpy .npy
     Аргументы:
         src_path: путь к файлу EGM96_data.h с коэффициентами
@@ -18,14 +43,13 @@ def convert_egm96_c_to_npy(src_path: str = ""):
     if not src_path:
         src_path = os.environ.get("EGM96_SRC", "")
     if not src_path:
-        print("ОШИБКА: укажите путь к EGM96_data.h")
-        print("  python prepare_data.py /path/to/EGM96_data.h")
-        print("  или установите переменную EGM96_SRC")
-        return
-    dst_path = os.path.join(DATA_DIR, 'egm96_coeff.npy')
+        raise ModelDataError("Укажите путь к EGM96_data.h или EGM96_SRC; см. README.md")
+    dst_path = os.path.join(DATA_DIR, EGM96_FILE)
 
-    with open(src_path, 'r', encoding='utf-8') as f:
-        content = f.read()
+    raw = Path(src_path).read_bytes()
+    if sha256 is not None and hashlib.sha256(raw).hexdigest() != sha256.lower():
+        raise ModelDataError("SHA-256 заголовка EGM96 не совпадает с заданной")
+    content = raw.decode("utf-8")
 
     start_match = re.search(r'\{\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\}', content)
     if start_match is None:
@@ -58,20 +82,19 @@ def convert_egm96_c_to_npy(src_path: str = ""):
     arr = np.asarray(rows, dtype=np.float64)
     n = len(rows)
 
-    np.save(dst_path, arr)
+    _save_atomic(dst_path, validate_array(EGM96_FILE, arr, EGM96_SHAPE))
     print(f'EGM96: {n} записей сохранено в {dst_path} ({os.path.getsize(dst_path)//1024} KB)')
     return arr
 
 def generate_dem_1deg():
     """Генерирует 1°×1° DEM (модель рельефа)"""
-    dst_path = os.path.join(DATA_DIR, 'dem_1deg.npy')
+    dst_path = os.path.join(DATA_DIR, DEM_FILE)
 
     dem = np.zeros((180, 360), dtype=np.float32)
 
     for i in range(180):
         lat = 90.0 - i - 0.5
         lat_rad = math.radians(lat)
-        cos_lat = abs(math.cos(lat_rad))
 
         if lat > 75:
             base = 50.0
@@ -206,27 +229,57 @@ def generate_dem_1deg():
 
             dem[i, j] = max(-400.0, min(8848.0, h))
 
-    np.save(dst_path, dem)
+    _save_atomic(dst_path, validate_array(DEM_FILE, dem, DEM_SHAPE))
     print(f'DEM 1°: {dem.shape} сохранен в {dst_path} ({os.path.getsize(dst_path)//1024} KB)')
     print(f'  мин: {dem.min():.0f} м, макс: {dem.max():.0f} м, среднее: {dem.mean():.0f} м')
     return dem
 
 
-def main(argv: list[str] | None = None) -> None:
-    import sys
+def check_data() -> None:
+    load_array(DATA_DIR, EGM96_FILE, EGM96_SHAPE)
+    load_array(DATA_DIR, DEM_FILE, DEM_SHAPE)
 
-    args = sys.argv[1:] if argv is None else argv
-    src = args[0] if args else os.environ.get("EGM96_SRC", "")
-    print('=== Подготовка данных Gravity Bot ===')
-    if src:
-        convert_egm96_c_to_npy(src)
-    else:
-        print("Пропуск EGM96 (файл уже существует)" if os.path.exists(
-            os.path.join(DATA_DIR, 'egm96_coeff.npy')) else
-            "Укажите путь к EGM96_data.h для генерации EGM96")
-    generate_dem_1deg()
-    print('Готово!')
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Подготовка данных Gravity Bot")
+    parser.add_argument("source", nargs="?", help="путь к EGM96_data.h")
+    parser.add_argument("--egm96-sha256", help="проверенная SHA-256 исходного заголовка")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--check", action="store_true", help="проверить оба массива без сети")
+    modes.add_argument("--dem-only", action="store_true", help="подготовить только синтетическую DEM")
+    args = parser.parse_args(argv)
+    if (args.check or args.dem_only) and (args.source or args.egm96_sha256):
+        parser.error("путь и SHA-256 несовместимы с --check и --dem-only")
+
+    try:
+        if args.check:
+            check_data()
+            print("Данные EGM96 и DEM готовы.")
+            return 0
+        if args.dem_only:
+            generate_dem_1deg()
+            print("Подготовлена только DEM; готовность EGM96 не проверялась.")
+            return 0
+
+        src = args.source or os.environ.get("EGM96_SRC", "")
+        if args.egm96_sha256:
+            if not src or not re.fullmatch(r"[a-fA-F0-9]{64}", args.egm96_sha256):
+                raise ModelDataError("Для проверки SHA-256 укажите корректный хеш и источник EGM96")
+        if src:
+            if args.egm96_sha256:
+                convert_egm96_c_to_npy(src, sha256=args.egm96_sha256)
+            else:
+                convert_egm96_c_to_npy(src)
+        else:
+            load_array(DATA_DIR, EGM96_FILE, EGM96_SHAPE)
+        generate_dem_1deg()
+        check_data()
+    except (OSError, ValueError) as error:
+        print(f"Данные модели не готовы: {error}", file=sys.stderr)
+        return 1
+    print("Данные EGM96 и DEM готовы.")
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

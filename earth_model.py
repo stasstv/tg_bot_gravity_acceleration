@@ -2,15 +2,17 @@
 Earth Model: WGS84 + Somigliana + EGM96 (360) + DEM 1 + Bouguer
 """
 import math
-import os
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal
 
 import numpy as np
 
+from model_data import DEM_FILE, DEM_SHAPE, EGM96_FILE, EGM96_SHAPE, MODEL_DIR, load_array
+
 A = 6378137.0
 F = 1.0 / 298.257223563
+# Public constants retained for compatibility with callers outside the repository.
 B = A * (1.0 - F)
 E2 = 2.0 * F - F * F
 E = math.sqrt(E2)
@@ -33,29 +35,18 @@ _NMAX = 360
 _COEFFS = 65341
 _NMAX2P = 2 * _NMAX + 1
 
-_DATA_DIR = os.path.dirname(os.path.abspath(__file__))
+# Load on demand, so a clean source checkout can import and run unit tests.
+_EGM96 = None
+_DEM = None
 
 
-def _validate_model_data(name: str, data: np.ndarray, expected_shape: tuple[int, ...]) -> np.ndarray:
-    if data.shape != expected_shape:
-        raise ValueError(
-            f"Некорректная форма {name}: ожидалась {expected_shape}, получена {data.shape}"
-        )
-    is_real_numeric = (
-        np.issubdtype(data.dtype, np.integer)
-        or np.issubdtype(data.dtype, np.floating)
-    )
-    if not is_real_numeric or not np.isfinite(data).all():
-        raise ValueError(f"{name} должен содержать только конечные вещественные числа")
-    return data
+def load_model_data() -> None:
+    global _EGM96, _DEM
+    coefficients = load_array(MODEL_DIR, EGM96_FILE, EGM96_SHAPE)
+    terrain = load_array(MODEL_DIR, DEM_FILE, DEM_SHAPE)
+    _EGM96 = coefficients
+    _DEM = terrain
 
-
-_EGM96 = _validate_model_data(
-    'egm96_coeff.npy', np.load(os.path.join(_DATA_DIR, 'egm96_coeff.npy')), (_COEFFS + 1, 4)
-)
-_DEM = _validate_model_data(
-    'dem_1deg.npy', np.load(os.path.join(_DATA_DIR, 'dem_1deg.npy')), (180, 360)
-)
 
 _sqrt_arr = np.sqrt(np.arange(_NMAX2P + 1, dtype=np.float64))
 _DRTS = np.zeros(_NMAX2P + 1, dtype=np.float64)
@@ -120,21 +111,12 @@ def _legfdn(m: int, theta: float):
         n2 = 2 * n
         rlnn[n1] = _DRTS[n2 + 1] * _DIRT[n2] * sithet * rlnn[n]
 
-    if m == 0:
-        rleg[1] = 1.0
-        rleg[2] = cothet * _DRTS[3]
-    elif m == 1:
-        rleg[2] = rlnn[2]
-        rleg[3] = _DRTS[5] * cothet * rleg[2]
-
     rleg[m + 1] = rlnn[m + 1]
 
     if m + 2 <= nmax1:
         rleg[m + 2] = _DRTS[2 * (m + 1) + 1] * cothet * rleg[m + 1]
         for n1 in range(m + 3, nmax1 + 1):
             n = n1 - 1
-            if (m == 0 and n < 2) or (m == 1 and n < 3):
-                continue
             n2 = 2 * n
             rleg[n1] = (_DRTS[n2 + 1] * _DIRT[n + m] * _DIRT[n - m] *
                        (_DRTS[n2 - 1] * cothet * rleg[n1 - 1] -
@@ -159,6 +141,10 @@ def _dscml(rlon: float):
 
 
 def _hundu(p, sinml, cosml, gr, re):
+    global _EGM96
+    if _EGM96 is None:
+        _EGM96 = load_array(MODEL_DIR, EGM96_FILE, EGM96_SHAPE)
+    coefficients = _EGM96
     ar = A / re
     arn = ar
     ac = 0.0
@@ -167,9 +153,9 @@ def _hundu(p, sinml, cosml, gr, re):
     for n in range(2, _NMAX + 1):
         arn *= ar
         k += 1
-        sumc = p[k] * _EGM96[k, 0]
-        sum_ = p[k] * _EGM96[k, 2]
-        E = _EGM96[k + 1:k + n + 1]
+        sumc = p[k] * coefficients[k, 0]
+        sum_ = p[k] * coefficients[k, 2]
+        E = coefficients[k + 1:k + n + 1]
         pp = p[k + 1:k + n + 1]
         cm = cosml[1:n + 1]
         sm = sinml[1:n + 1]
@@ -179,11 +165,9 @@ def _hundu(p, sinml, cosml, gr, re):
         ac += sumc
         a += sum_ * arn
 
-    ac += (_EGM96[1, 0] + p[2] * _EGM96[2, 0] +
-           p[3] * (_EGM96[3, 0] * cosml[1] + _EGM96[3, 1] * sinml[1]))
+    ac += (coefficients[1, 0] + p[2] * coefficients[2, 0] +
+           p[3] * (coefficients[3, 0] * cosml[1] + coefficients[3, 1] * sinml[1]))
 
-    if gr * re == 0.0:
-        return 0.0
     return (a * GM) / (gr * re) + ac / 100.0 - 0.53
 
 
@@ -229,15 +213,20 @@ def compute_dem_height(lat_deg: float, lon_deg: float) -> float:
     i1 = min(i0 + 1, 179)
     fi = row - i0
 
-    column = ((lon_deg % 360.0) - 0.5) % 360.0
-    j0 = int(math.floor(column))
-    j1 = (j0 + 1) % 360
-    fj = column - j0
+    column = (lon_deg % 360.0) - 0.5
+    west = math.floor(column)
+    j0 = west % 360
+    j1 = (west + 1) % 360
+    fj = column - west
 
-    h00 = _DEM[i0, j0]
-    h10 = _DEM[i1, j0]
-    h01 = _DEM[i0, j1]
-    h11 = _DEM[i1, j1]
+    global _DEM
+    if _DEM is None:
+        _DEM = load_array(MODEL_DIR, DEM_FILE, DEM_SHAPE)
+    terrain = _DEM
+    h00 = terrain[i0, j0]
+    h10 = terrain[i1, j0]
+    h01 = terrain[i0, j1]
+    h11 = terrain[i1, j1]
 
     h0 = h00 * (1.0 - fj) + h01 * fj
     h1 = h10 * (1.0 - fj) + h11 * fj

@@ -4,3 +4,6 @@ __pycache__/
 *.pyc
 .git/
 AGENTS.md
+
+.venv/
+.ruff_cache/

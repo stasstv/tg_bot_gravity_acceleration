@@ -5,3 +5,5 @@ venv/
 *.npy
 .opencode
 tests/
+.venv/
+.ruff_cache/

@@ -1,9 +1,10 @@
+import asyncio
 import logging
 import os
 from importlib.util import find_spec
-from time import time
 from urllib.parse import urlsplit
-from uuid import uuid4
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
@@ -19,7 +20,12 @@ from earth_model import (
     GravityResult,
     compute_gravity_details,
     is_valid_orthometric_height,
+    load_model_data,
 )
+
+from gravity_runtime import Pending, PendingStore, RateLimiter, RequestKey
+from model_data import ModelDataError
+from safe_logging import configure_logging
 
 try:
     from dotenv import load_dotenv
@@ -27,17 +33,115 @@ try:
 except ImportError:
     pass
 
-logging.basicConfig(
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    level=logging.INFO
-)
 logger = logging.getLogger(__name__)
 
-RATE_LIMIT_WINDOW = 1.0
-RATE_LIMIT_MAX = 5
-_rate_limit_buckets: dict = {}
-_PENDING_LOCATION_KEY = "pending_gravity_location"
 _AUTO_CALLBACK_PREFIX = "gravity:auto:"
+_RUNTIME_KEY = "gravity_runtime"
+_BUSY = "Бот занят. Попробуйте ещё раз через несколько секунд."
+_STALE = "Запрос устарел. Отправьте геолокацию ещё раз."
+_FAILED = "Не удалось выполнить расчёт. Попробуйте ещё раз."
+_UPDATE_QUEUE_SIZE = 64
+_CALC_QUEUE_SIZE = 32
+
+
+@dataclass
+class Work:
+    key: RequestKey
+    pending: Pending
+    height: float | None
+    send: Callable[[str], Awaitable[object]]
+
+
+class Runtime:
+    def __init__(
+        self, pending: PendingStore | None = None, rates: RateLimiter | None = None,
+        max_queued: int = _CALC_QUEUE_SIZE,
+    ):
+        self.pending = pending if pending is not None else PendingStore()
+        self.rates = rates if rates is not None else RateLimiter()
+        self.queue: asyncio.Queue[Work | None] = asyncio.Queue(maxsize=max_queued)
+        self.worker: asyncio.Task | None = None
+        self.janitor: asyncio.Task | None = None
+        self.closing = False
+
+    def start(self) -> None:
+        self.worker = asyncio.create_task(self._run(), name="gravity-worker")
+        self.janitor = asyncio.create_task(self._cleanup(), name="gravity-cleanup")
+
+    def admit(self, work: Work) -> str | None:
+        if self.closing or self.queue.full():
+            return _BUSY
+        if not self.pending.claim(work.key, work.pending):
+            return "Для этой геолокации расчёт уже выполняется."
+        self.queue.put_nowait(work)
+        return None
+
+    async def _cleanup(self) -> None:
+        while True:
+            await asyncio.sleep(1)
+            self.pending.prune()
+            self.rates.prune()
+
+    async def _run(self) -> None:
+        while True:
+            work = await self.queue.get()
+            try:
+                if work is None:
+                    return
+                if self.closing or self.pending.get(work.key) is not work.pending:
+                    continue
+                try:
+                    response = await asyncio.to_thread(_calculate_pending_location, work.pending, work.height)
+                    if self.pending.get(work.key) is work.pending:
+                        await work.send(response)
+                except Exception as error:
+                    logger.warning("Не удалось выполнить или отправить расчёт (%s).", type(error).__name__)
+                    if self.pending.get(work.key) is work.pending:
+                        try:
+                            await work.send(_FAILED)
+                        except Exception:
+                            logger.warning("Не удалось отправить уведомление об ошибке расчёта.")
+                    self.pending.finish(work.key, work.pending, retry=True)
+                else:
+                    self.pending.finish(work.key, work.pending)
+            finally:
+                self.queue.task_done()
+
+    async def stop(self) -> None:
+        if self.closing:
+            return
+        self.closing = True
+        if self.janitor is not None:
+            self.janitor.cancel()
+            await asyncio.gather(self.janitor, return_exceptions=True)
+        # Discard work not yet started; let at most one running calculation finish.
+        while not self.queue.empty():
+            self.queue.get_nowait()
+            self.queue.task_done()
+        if self.worker is not None:
+            self.queue.put_nowait(None)
+            await self.worker
+        self.pending.entries.clear()
+        self.rates.buckets.clear()
+
+
+async def _start_runtime(app) -> None:
+    app.bot_data[_RUNTIME_KEY] = runtime = Runtime()
+    runtime.start()
+
+
+async def _stop_runtime(app) -> None:
+    runtime = app.bot_data.pop(_RUNTIME_KEY, None)
+    if runtime is not None:
+        await runtime.stop()
+
+
+def _request_key(update: Update) -> RequestKey | None:
+    user, chat, message = update.effective_user, update.effective_chat, update.effective_message
+    if user is None or chat is None or message is None:
+        return None
+    thread = getattr(message, "message_thread_id", None) if getattr(message, "is_topic_message", False) else None
+    return (chat.id, user.id, thread)
 
 
 def _get_telegram_proxy_url() -> str | None:
@@ -82,7 +186,10 @@ def _get_telegram_proxy_url() -> str | None:
 
 
 def _build_application(token: str, proxy_url: str | None = None):
-    builder = ApplicationBuilder().token(token)
+    builder = (
+        ApplicationBuilder().token(token).update_queue(asyncio.Queue(maxsize=_UPDATE_QUEUE_SIZE))
+        .post_init(_start_runtime).post_stop(_stop_runtime).post_shutdown(_stop_runtime)
+    )
     if proxy_url is None:
         return builder.build()
 
@@ -96,22 +203,8 @@ def _build_application(token: str, proxy_url: str | None = None):
     return builder.build()
 
 
-def _rate_limit(user_id: int) -> bool:
-    now = time()
-    ts = [t for t in _rate_limit_buckets.get(user_id, []) if now - t < RATE_LIMIT_WINDOW]
-    if len(ts) >= RATE_LIMIT_MAX:
-        _rate_limit_buckets[user_id] = ts
-        return False
-    ts.append(now)
-    _rate_limit_buckets[user_id] = ts
-    if len(_rate_limit_buckets) > 10000:
-        for uid in [u for u, v in _rate_limit_buckets.items() if not v or now - v[-1] >= RATE_LIMIT_WINDOW]:
-            del _rate_limit_buckets[uid]
-    return True
-
-
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         "Привет! Я бот для расчета ускорения свободного падения.\n\n"
         "Отправь мне свое местоположение (геолокацию), и я рассчитаю:\n"
         "• Ускорение свободного падения (g)\n"
@@ -125,13 +218,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         "Как использовать:\n"
         "1. Отправьте свое местоположение через кнопку скрепки 📎\n"
         "2. После геолокации укажите известную высоту над уровнем моря в метрах "
         "или нажмите «Продолжить автоматически»\n"
-        "3. Ручная высота имеет приоритет; автоматически используется высота GPS, "
-        "а при её отсутствии — синтетическая DEM\n"
+        "3. Ручная высота имеет приоритет; автоматически используется синтетическая DEM\n"
         "4. Допустимый диапазон высоты: от -500 до 20000 м\n\n"
         "В ответе указаны итоговое ускорение, высота, ундуляция EGM96, "
         "поправки и Δg относительно нормальной гравитации в мГал.\n\n"
@@ -148,59 +240,46 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def location_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user_id = update.effective_user.id if update.effective_user else 0
-    if not _rate_limit(user_id):
-        await update.message.reply_text("Слишком много запросов. Подождите немного.")
+    key = _request_key(update)
+    if key is None:
         return
-
+    runtime: Runtime = context.bot_data[_RUNTIME_KEY]
+    message = update.effective_message
+    if not runtime.rates.allow(key[1]):
+        await message.reply_text("Слишком много запросов. Подождите немного.")
+        return
+    loc = message.location
+    lat, lon = loc.latitude, loc.longitude
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        await message.reply_text("Некорректные координаты: широта от −90 до 90, долгота от −180 до 180.")
+        return
+    pending = runtime.pending.start(key, lat, lon)
+    if pending is None:
+        await message.reply_text(_BUSY)
+        return
+    keyboard = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("Продолжить автоматически", callback_data=_AUTO_CALLBACK_PREFIX + pending.callback_id)]]
+    )
     try:
-        loc = update.message.location
-        lat = loc.latitude
-        lon = loc.longitude
-        alt = loc.altitude
-
-        if not (-90 <= lat <= 90):
-            await update.message.reply_text("Ошибка: широта должна быть от -90 до 90")
-            return
-        if not (-180 <= lon <= 180):
-            await update.message.reply_text("Ошибка: долгота должна быть от -180 до 180")
-            return
-
-        context.user_data[_PENDING_LOCATION_KEY] = {
-            "latitude": lat,
-            "longitude": lon,
-            "gps_altitude": alt,
-            "callback_id": uuid4().hex,
-        }
-        callback_data = _AUTO_CALLBACK_PREFIX + context.user_data[_PENDING_LOCATION_KEY]["callback_id"]
-        keyboard = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("Продолжить автоматически", callback_data=callback_data)]]
-        )
-        await update.message.reply_text(
+        await message.reply_text(
             "Если известна высота над уровнем моря, отправьте её в метрах.\n"
-            "Или продолжите автоматически: будет использована высота GPS, "
-            "а при её отсутствии — синтетическая DEM.",
+            "Или продолжите автоматически: будет использована оценка по синтетической DEM.",
             reply_markup=keyboard,
         )
-
-    except Exception as e:
-        logger.error(f"Ошибка: {e}")
-        await update.message.reply_text("Произошла ошибка при расчете. Попробуйте еще раз.")
+    except Exception:
+        runtime.pending.finish(key, pending)
+        raise
 
 
 def _format_gravity_result(
     latitude: float,
     longitude: float,
     result: GravityResult,
-    gps_altitude: float | None = None,
 ) -> str:
     lines = [f"Координаты: {latitude:.4f}, {longitude:.4f}"]
 
     if result.height_source == "manual":
         lines.append(f"Высота (введена пользователем, над уровнем моря): {result.orthometric_height:.1f} м")
-    elif result.height_source == "gps":
-        lines.append(f"Высота GPS (эллипсоид WGS84): {gps_altitude:.1f} м")
-        lines.append(f"Высота над уровнем моря: {result.orthometric_height:.1f} м")
     else:
         lines.append(
             f"Высота над уровнем моря (синтетическая DEM, оценка): "
@@ -217,76 +296,64 @@ def _format_gravity_result(
     return "\n".join(lines)
 
 
-def _calculate_pending_location(
-    pending: dict,
-    orthometric_height: float | None = None,
-) -> str:
-    latitude = pending["latitude"]
-    longitude = pending["longitude"]
-    gps_altitude = pending["gps_altitude"]
-    if orthometric_height is None:
-        result = compute_gravity_details(latitude, longitude, altitude=gps_altitude)
-    else:
-        result = compute_gravity_details(
-            latitude,
-            longitude,
-            altitude=gps_altitude,
-            orthometric_height=orthometric_height,
-        )
-    return _format_gravity_result(latitude, longitude, result, gps_altitude)
+def _calculate_pending_location(pending: Pending, orthometric_height: float | None = None) -> str:
+    result = compute_gravity_details(
+        pending.latitude, pending.longitude, orthometric_height=orthometric_height
+    )
+    return _format_gravity_result(pending.latitude, pending.longitude, result)
 
 
 async def manual_height_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    pending = context.user_data.get(_PENDING_LOCATION_KEY)
-    if pending is None or update.effective_message is None:
+    key = _request_key(update)
+    if key is None:
         return
-
+    runtime: Runtime = context.bot_data[_RUNTIME_KEY]
+    pending = runtime.pending.get(key)
+    if pending is None:
+        return
+    message = update.effective_message
     try:
-        height = float(update.effective_message.text.strip().replace(",", "."))
+        height = float(message.text.strip().replace(",", "."))
     except (AttributeError, ValueError):
         height = None
-
     if not is_valid_orthometric_height(height):
-        await update.effective_message.reply_text(
+        await message.reply_text(
             "Введите высоту над уровнем моря числом от -500 до 20000 м "
             "(можно использовать запятую) или нажмите «Продолжить автоматически»."
         )
         return
-
-    try:
-        response = _calculate_pending_location(pending, orthometric_height=height)
-        await update.effective_message.reply_text(response)
-        context.user_data.pop(_PENDING_LOCATION_KEY, None)
-    except Exception as e:
-        logger.error(f"Ошибка: {e}")
-        await update.effective_message.reply_text("Произошла ошибка при расчете. Попробуйте еще раз.")
+    reason = runtime.admit(Work(key, pending, height, message.reply_text))
+    if reason is not None:
+        await message.reply_text(reason)
 
 
 async def automatic_height_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    await query.answer()
-    pending = context.user_data.get(_PENDING_LOCATION_KEY)
-    if pending is None or query.data != _AUTO_CALLBACK_PREFIX + pending.get("callback_id", ""):
-        await query.edit_message_text("Запрос устарел. Отправьте геолокацию ещё раз.")
+    key = _request_key(update)
+    runtime: Runtime = context.bot_data[_RUNTIME_KEY]
+    pending = runtime.pending.get(key) if key is not None else None
+    if pending is None or query.data != _AUTO_CALLBACK_PREFIX + pending.callback_id:
+        await query.answer(_STALE, show_alert=True)
         return
-
-    try:
-        response = _calculate_pending_location(pending)
-        await query.edit_message_text(response)
-        context.user_data.pop(_PENDING_LOCATION_KEY, None)
-    except Exception as e:
-        logger.error(f"Ошибка: {e}")
-        await query.edit_message_text("Произошла ошибка при расчете. Попробуйте еще раз.")
+    reason = runtime.admit(Work(key, pending, None, query.edit_message_text))
+    if reason is None:
+        await query.answer()
+    else:
+        await query.answer(reason, show_alert=True)
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    logger.error(f"Ошибка: {context.error}")
+    logger.error("Ошибка обработки Telegram (%s).", type(context.error).__name__)
     if isinstance(update, Update) and update.effective_message:
-        await update.effective_message.reply_text("Произошла ошибка. Попробуйте позже.")
+        try:
+            await update.effective_message.reply_text("Произошла ошибка. Попробуйте позже.")
+        except Exception:
+            logger.warning("Не удалось отправить уведомление об ошибке обработки.")
 
 
 def main() -> None:
-    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    configure_logging(token)
     if not token:
         logger.error(
             "Токен не найден! Установите TELEGRAM_BOT_TOKEN\n"
@@ -300,21 +367,37 @@ def main() -> None:
         logger.error("%s", error)
         raise SystemExit(1) from None
 
+    configure_logging(token, proxy_url)
+    try:
+        load_model_data()
+    except ModelDataError as error:
+        logger.error("%s", error)
+        raise SystemExit(1) from None
+
+    try:
+        _run_bot(token, proxy_url)
+    except Exception as error:
+        # Never pass an uncaught transport/configuration traceback to stderr.
+        logger.error("Бот остановлен из-за ошибки запуска или соединения (%s).", type(error).__name__)
+        raise SystemExit(1) from None
+
+
+def _run_bot(token: str, proxy_url: str | None) -> None:
     app = _build_application(token, proxy_url)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(MessageHandler(filters.LOCATION, location_handler))
+    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.LOCATION, location_handler))
     app.add_handler(
         CallbackQueryHandler(
             automatic_height_callback,
             pattern=f"^{_AUTO_CALLBACK_PREFIX[:-1]}(?::[0-9a-f]{{32}})?$",
         )
     )
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, manual_height_handler))
+    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, manual_height_handler))
     app.add_error_handler(error_handler)
 
     logger.info("Бот запущен!")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.run_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY])
 
 
 if __name__ == "__main__":
