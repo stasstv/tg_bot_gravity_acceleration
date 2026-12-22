@@ -1,10 +1,12 @@
 import unittest
 import os
+import math
 import tempfile
 from unittest.mock import patch
 
 import earth_model
 import prepare_data
+from model_data import validate_array
 
 
 class ComputeGravityDetailsTests(unittest.TestCase):
@@ -132,27 +134,27 @@ class DemGridSamplingTests(unittest.TestCase):
 
     def test_model_data_shapes_and_finite_values_are_validated(self):
         valid = earth_model.np.zeros((2, 4), dtype=earth_model.np.float64)
-        self.assertIs(earth_model._validate_model_data('test', valid, (2, 4)), valid)
+        self.assertIs(validate_array('test', valid, (2, 4)), valid)
 
         with self.assertRaisesRegex(ValueError, 'форма'):
-            earth_model._validate_model_data('test', valid, (3, 4))
+            validate_array('test', valid, (3, 4))
 
         with self.assertRaisesRegex(ValueError, 'форма'):
-            earth_model._validate_model_data('egm96_coeff.npy', valid, (65342, 4))
+            validate_array('egm96_coeff.npy', valid, (65342, 4))
 
         dem = earth_model.np.zeros((180, 360), dtype=earth_model.np.float32)
-        self.assertIs(earth_model._validate_model_data('dem_1deg.npy', dem, (180, 360)), dem)
+        self.assertIs(validate_array('dem_1deg.npy', dem, (180, 360)), dem)
         with self.assertRaisesRegex(ValueError, 'форма'):
-            earth_model._validate_model_data('dem_1deg.npy', dem[:, :-1], (180, 360))
+            validate_array('dem_1deg.npy', dem[:, :-1], (180, 360))
 
         invalid = valid.copy()
         invalid[0, 0] = float('nan')
         with self.assertRaisesRegex(ValueError, 'конечные вещественные'):
-            earth_model._validate_model_data('test', invalid, (2, 4))
+            validate_array('test', invalid, (2, 4))
 
         complex_data = earth_model.np.zeros((2, 4), dtype=earth_model.np.complex128)
         with self.assertRaisesRegex(ValueError, 'вещественные'):
-            earth_model._validate_model_data('test', complex_data, (2, 4))
+            validate_array('test', complex_data, (2, 4))
 
     def test_interpolated_dem_controls_ocean_and_bouguer_model(self):
         dem = earth_model.np.zeros((180, 360), dtype=earth_model.np.float32)
@@ -233,6 +235,7 @@ class Egm96DataPreparationTests(unittest.TestCase):
             patch.dict(os.environ, {'EGM96_SRC': '/tmp/egm96.h'}, clear=True),
             patch.object(prepare_data, 'convert_egm96_c_to_npy') as convert,
             patch.object(prepare_data, 'generate_dem_1deg'),
+            patch.object(prepare_data, 'check_data'),
         ):
             prepare_data.main([])
 
@@ -243,22 +246,36 @@ class Egm96DataPreparationTests(unittest.TestCase):
             patch.dict(os.environ, {'EGM96_SRC': '/tmp/env.h'}, clear=True),
             patch.object(prepare_data, 'convert_egm96_c_to_npy') as convert,
             patch.object(prepare_data, 'generate_dem_1deg'),
+            patch.object(prepare_data, 'check_data'),
         ):
             prepare_data.main(['/tmp/argument.h'])
 
         convert.assert_called_once_with('/tmp/argument.h')
 
-    def test_main_without_source_skips_egm96_and_generates_dem(self):
+    def test_main_without_source_fails_before_dem_generation(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(prepare_data, "DATA_DIR", directory),
+            patch.object(prepare_data, 'generate_dem_1deg') as generate_dem,
+        ):
+            self.assertEqual(prepare_data.main([]), 1)
+        generate_dem.assert_not_called()
+
+    def test_only_dem_is_an_explicit_mode(self):
         with (
             patch.dict(os.environ, {}, clear=True),
-            patch.object(prepare_data.os.path, 'exists', return_value=False),
             patch.object(prepare_data, 'convert_egm96_c_to_npy') as convert,
             patch.object(prepare_data, 'generate_dem_1deg') as generate_dem,
         ):
-            prepare_data.main([])
-
+            self.assertEqual(prepare_data.main(["--dem-only"]), 0)
         convert.assert_not_called()
         generate_dem.assert_called_once_with()
+
+    def test_first_dem_column_left_neighbor_does_not_wrap_to_360(self):
+        dem = earth_model.np.full((180, 360), 123.0)
+        with patch.object(earth_model, "_DEM", dem):
+            self.assertEqual(earth_model.compute_dem_height(0, math.nextafter(0.5, 0.0)), 123.0)
 
 
 if __name__ == '__main__':
